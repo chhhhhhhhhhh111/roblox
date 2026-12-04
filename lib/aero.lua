@@ -190,6 +190,106 @@ local function finite(n)
     return type(n) == "number" and n == n and math.abs(n) < math.huge
 end
 
+local function windowName(value)
+    assert(type(value) == "string", "window title must be a string")
+    value = value:match("^%s*(.-)%s*$")
+    local length = utf8.len(value)
+    assert(length and length > 0 and length <= 64 and not value:find("%c"), "window title must contain 1–64 characters")
+    return value
+end
+
+function Window:SetTitle(value)
+    assert(not self.Destroyed, "window destroyed")
+    self.Name = windowName(value)
+    self.Title.Text = self.Name
+    self.Launcher.Text = self.Name:sub(1, (utf8.offset(self.Name, 2) or (#self.Name + 1)) - 1):upper()
+    if self._configUI and self._configUI.Title then self._configUI.Title:Set(self.Name, true) end
+    return self
+end
+
+function Window:SetScale(value)
+    assert(not self.Destroyed and finite(value) and value >= 0.5 and value <= 2, "scale must be between 0.5 and 2")
+    self._requestedScale = value
+    self._fit()
+    if self._configUI and self._configUI.Scale then self._configUI.Scale:Set(value, true) end
+    return self
+end
+
+function Window:SetSize(width, height)
+    assert(not self.Destroyed and finite(width) and finite(height), "size must contain finite numbers")
+    assert(width >= (self.IsMobile and 280 or 580) and height >= (self.IsMobile and 320 or 350), "window size is too small")
+    if self.IsMobile then self._mobileWidth, self._mobileHeight = width, height
+    else self._baseWidth, self._baseHeight = width, height end
+    self._fit()
+    return self
+end
+
+function Window:_resizeFromPointer(active, pointer)
+    local scale, bounds = active.Scale, active.Bounds
+    local dx, dy = pointer.X - active.Start.X, pointer.Y - active.Start.Y
+    local screen = self.Viewport.AbsoluteSize
+    local minWidth = math.min((self.IsMobile and 280 or 580) * scale, bounds.Right - bounds.Left)
+    local minHeight = math.min((self.IsMobile and 320 or 350) * scale, bounds.Bottom - bounds.Top)
+    local left, top, right, bottom = bounds.Left, bounds.Top, bounds.Right, bounds.Bottom
+    if active.X == -1 then left = math.clamp(left + dx, 0, math.max(0, right - minWidth))
+    elseif active.X == 1 then right = math.clamp(right + dx, math.min(screen.X, left + minWidth), screen.X) end
+    if active.Y == -1 then top = math.clamp(top + dy, 0, math.max(0, bottom - minHeight))
+    elseif active.Y == 1 then bottom = math.clamp(bottom + dy, math.min(screen.Y, top + minHeight), screen.Y) end
+    local width, height = (right - left) / scale, (bottom - top) / scale
+    if self.IsMobile then self._mobileWidth, self._mobileHeight = width, height
+    else self._baseWidth, self._baseHeight = width, height end
+    self._fit("resize")
+    self.Root.Position = UDim2.fromOffset((left + right) / 2, (top + bottom) / 2)
+end
+
+function Window:_createResizeHandles()
+    self.ResizeHandles = {}
+    local specs = {
+        { "Left", -1, 0 }, { "Right", 1, 0 }, { "Top", 0, -1 }, { "Bottom", 0, 1 },
+        { "TopLeft", -1, -1 }, { "TopRight", 1, -1 },
+        { "BottomLeft", -1, 1 }, { "BottomRight", 1, 1 },
+    }
+    for _, spec in ipairs(specs) do
+        local name, x, y = spec[1], spec[2], spec[3]
+        local hit = button(self.Root, "", { Name = "Resize" .. name, ZIndex = x ~= 0 and y ~= 0 and 90 or 80 })
+        self.ResizeHandles[name] = hit
+        self:_bindDrag(hit, function(pointer)
+            local active = self._drag
+            if not active.Start then
+                self:_closePopup()
+                self:_cancelCapture()
+                local p = self.Root.AbsolutePosition - self.Viewport.AbsolutePosition
+                local size = self.Root.AbsoluteSize
+                active.Start, active.Scale, active.X, active.Y = pointer, self.Scale.Scale, x, y
+                active.Bounds = { Left = p.X, Top = p.Y, Right = p.X + size.X, Bottom = p.Y + size.Y }
+            end
+            self:_resizeFromPointer(active, pointer)
+        end)
+    end
+    local grip = self.ResizeHandles.BottomRight
+    for offset = 0, 6, 6 do line(grip, 8 + offset, 21, 21, 8 + offset, C.Muted, 1.4) end
+end
+
+function Window:_layoutResizeHandles()
+    if not self.ResizeHandles then return end
+    local thickness = (self.IsMobile and 12 or 6) / self.Scale.Scale
+    local corner = (self.IsMobile and 28 or 24) / self.Scale.Scale
+    for name, hit in pairs(self.ResizeHandles) do
+        local left, right = name:find("Left") ~= nil, name:find("Right") ~= nil
+        local top, bottom = name:find("Top") ~= nil, name:find("Bottom") ~= nil
+        if (left or right) and (top or bottom) then
+            hit.Position = UDim2.new(right and 1 or 0, right and -corner or 0, bottom and 1 or 0, bottom and -corner or 0)
+            hit.Size = UDim2.fromOffset(corner, corner)
+        elseif left or right then
+            hit.Position = UDim2.new(right and 1 or 0, right and -thickness or 0, 0, corner)
+            hit.Size = UDim2.new(0, thickness, 1, -corner * 2)
+        else
+            hit.Position = UDim2.new(0, corner, bottom and 1 or 0, bottom and -thickness or 0)
+            hit.Size = UDim2.new(1, -corner * 2, 0, thickness)
+        end
+    end
+end
+
 local function call(callback, ...)
     if not callback then return end
     local ok, err = pcall(callback, ...)
@@ -348,7 +448,7 @@ function Window:Notify(message)
         BackgroundTransparency = 0, BackgroundColor3 = C.Popup, ClipsDescendants = true }), 8)
     stroke(gui, C.Line)
     frame(gui, { BackgroundTransparency = 0, BackgroundColor3 = self.Accent, Size = UDim2.new(0, 3, 1, 0) })
-    text(gui, options.Title or "Aero", { Position = UDim2.fromOffset(16, 9), Size = UDim2.new(1, -52, 0, 20),
+    text(gui, options.Title or self.Name, { Position = UDim2.fromOffset(16, 9), Size = UDim2.new(1, -52, 0, 20),
         Font = Enum.Font.GothamMedium, TextSize = 13 })
     text(gui, tostring(options.Content or ""), { Position = UDim2.fromOffset(16, 32), Size = UDim2.new(1, -30, 0, 36),
         TextColor3 = C.Muted, TextSize = 12, TextWrapped = true, TextTruncate = Enum.TextTruncate.None,
@@ -410,7 +510,7 @@ function Window:SelectTab(tab)
     self:_closePopup()
     self:_cancelCapture()
     self.ActiveTab = tab
-    self.Title.Text = tab.Name
+    self.Subtitle.Text = tab.Name
     if self.TitleIcon then self.TitleIcon:Destroy() end
     self.TitleIcon = icon(self.Header, tab.Icon, UDim2.fromOffset(self.IsMobile and 14 or 22, self.IsMobile and 18 or 27))
     for _, other in ipairs(self.Tabs) do
@@ -1021,6 +1121,17 @@ function Window:AddConfigTab(options)
     if self._configUI then return self._configUI.Tab end
     options = options or {}
     local tab = self:AddTab({ Name = options.Name or "Config", Icon = "list" })
+    local title = tab:AddTextbox({ Name = "Interface name", Flag = "__aero.ui.title", Save = false,
+        Default = self.Name, MaxLength = 256, Callback = function(value)
+            local ok, err = pcall(function() self:SetTitle(value) end)
+            if not ok then
+                self._configUI.Title:Set(self.Name, true)
+                self:Notify(err)
+            end
+        end })
+    local scale = tab:AddSlider({ Name = "Interface scale", Flag = "__aero.ui.scale", Save = false,
+        Min = 0.5, Max = 2, Step = 0.05, Default = self._requestedScale, Suffix = "x",
+        Callback = function(value) self:SetScale(value) end })
     local nameBox = tab:AddTextbox({ Name = "New profile name", Flag = "__aero.profile.name", Save = false,
         Placeholder = "My configuration", MaxLength = 96 })
     local selected = tab:AddDropdown({ Name = "Saved profiles", Flag = "__aero.profile.selected", Save = false,
@@ -1053,8 +1164,7 @@ function Window:AddConfigTab(options)
         local _, err = self:RefreshProfiles(); self:Notify(err or "Profile list refreshed")
     end })
     local status = tab:AddLabel("Loading profile list...")
-    tab:AddLabel("Icons by Icons8 • icons8.com")
-    self._configUI = { Tab = tab, Name = nameBox, List = selected, Status = status }
+    self._configUI = { Tab = tab, Name = nameBox, List = selected, Status = status, Title = title, Scale = scale }
     self:RefreshProfiles()
     return tab
 end
@@ -1065,10 +1175,13 @@ function Aero:CreateWindow(options)
     options = options or {}
     local id = options.Id or "AeroUI"
     local device = options.Device or "Auto"
+    local name = windowName(options.Name or options.Title or "Aero")
+    local scale = options.Scale or 1
+    assert(finite(scale) and scale >= 0.5 and scale <= 2, "Scale must be between 0.5 and 2")
     assert(device == "Auto" or device == "PC" or device == "Phone", "Device must be Auto, PC or Phone")
     local folderId = tostring(id):gsub("[^%w_%-]", "_")
     if self._windows[id] then self._windows[id]:Destroy() end
-    local w = setmetatable({ Id = id, Width = options.Width or 620, Height = options.Height or 450,
+    local w = setmetatable({ Id = id, Name = name, _requestedScale = scale, Width = options.Width or 620, Height = options.Height or 450,
         Accent = options.Accent or C.Accent, ConfigFile = options.ConfigFile or "aero-config.json",
         ConfigFolder = configFolder(options.ConfigFolder or ("Aero/configs/" .. folderId)),
         Device = device, IsMobile = false, _baseWidth = options.Width or 620, _baseHeight = options.Height or 450,
@@ -1110,8 +1223,10 @@ function Aero:CreateWindow(options)
     new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 2) }, w.TabList)
     w.Header = frame(w.Panel, { Position = UDim2.fromOffset(60, 0), Size = UDim2.new(1, -60, 0, 74) })
     local drag = button(w.Header, "", { Size = UDim2.new(1, -295, 1, 0) })
-    w.Title = text(w.Header, options.Title or "Visuals", { Position = UDim2.fromOffset(60, 0),
-        Size = UDim2.new(1, -355, 1, 0), Font = Enum.Font.GothamMedium, TextSize = 17 })
+    w.Title = text(w.Header, w.Name, { Position = UDim2.fromOffset(60, 16),
+        Size = UDim2.new(1, -355, 0, 24), Font = Enum.Font.GothamMedium, TextSize = 17 })
+    w.Subtitle = text(w.Header, "", { Position = UDim2.fromOffset(60, 40),
+        Size = UDim2.new(1, -355, 0, 18), TextSize = 11, TextColor3 = C.Muted })
     w.Search = input(w.Header, "Search", { Position = UDim2.new(1, -292, 0, 20), Size = UDim2.fromOffset(180, 38),
         TextXAlignment = Enum.TextXAlignment.Left, TextSize = 12 })
     round(w.Search, 100)
@@ -1124,14 +1239,13 @@ function Aero:CreateWindow(options)
     icon(close, "close")
     w.SaveButton, w.CloseButton, w.HeaderDrag = save, close, drag
     w.Overlay = frame(w.Root, { Name = "Overlay", Size = UDim2.fromScale(1, 1), ZIndex = 50 })
-    w.Credit = text(w.Panel, "Icons by Icons8 • icons8.com", { Position = UDim2.new(0, 80, 1, -25),
-        Size = UDim2.new(1, -94, 0, 18), TextColor3 = C.Muted, TextSize = 10 })
     w.ToastHost = frame(w.Viewport, { Name = "Notifications", AnchorPoint = Vector2.new(1, 1),
         Position = UDim2.new(1, -12, 1, -12), Size = UDim2.new(0, 320, 1, -24), ZIndex = 200 })
     w.Launcher = round(button(w.Viewport, "A", { Name = "MenuToggle", BackgroundTransparency = 0,
         BackgroundColor3 = C.Popup, Position = UDim2.fromOffset(12, 88), Size = UDim2.fromOffset(46, 46),
         TextSize = 20, Font = Enum.Font.GothamBold, TextColor3 = w.Accent, ZIndex = 150 }), 14)
     stroke(w.Launcher, w.Accent)
+    w:SetTitle(w.Name)
     w:_bindDrag(w.Launcher, function(p)
         local active = w._drag
         if not active.Start then
@@ -1221,7 +1335,9 @@ function Aero:CreateWindow(options)
         end
     end)
     w:_connect(UIS.WindowFocusReleased, function() w._drag = nil; w:_releaseKeys(); w:_cancelCapture() end)
-    local function fit()
+    w:_createResizeHandles()
+    local function fit(reason)
+        local resizing = reason == "resize"
         local full = w.Gui.AbsoluteSize
         local topLeft, bottomRight = Vector2.new(0, 0), Vector2.new(0, 0)
         pcall(function() topLeft, bottomRight = game:GetService("GuiService"):GetGuiInset() end)
@@ -1231,21 +1347,28 @@ function Aero:CreateWindow(options)
         local mobile = device == "Phone" or (device == "Auto" and UIS.TouchEnabled and (not UIS.KeyboardEnabled or size.X < 700))
         if mobile ~= w.IsMobile then w:_releaseKeys(); w:_cancelCapture() end
         w.IsMobile = mobile == true
-        if w.IsMobile then
-            w.Width = math.max(280, math.min(size.X > size.Y and 620 or 420, size.X - 24))
-            w.Height = math.max(320, math.min(options.MobileHeight or 640, size.Y - 24))
+        if resizing and w.IsMobile then
+            w.Width, w.Height = w._mobileWidth, w._mobileHeight
+        elseif w.IsMobile then
+            w.Width = math.max(280, math.min(w._mobileWidth or (size.X > size.Y and 620 or 420), size.X - 24))
+            w.Height = math.max(320, math.min(w._mobileHeight or options.MobileHeight or 640, size.Y - 24))
         else w.Width, w.Height = w._baseWidth, w._baseHeight end
         w.Root.Size = UDim2.fromOffset(w.Width, w.Height)
-        w.Scale.Scale = math.max(0.1, math.min(options.Scale or 1, (size.X - 24) / w.Width, (size.Y - 24) / w.Height))
-        w.Root.Position = UDim2.fromScale(0.5, 0.5)
+        if not resizing then
+            w.Scale.Scale = math.max(0.1, math.min(w._requestedScale, (size.X - 24) / w.Width, (size.Y - 24) / w.Height))
+            w.Root.Position = UDim2.fromScale(0.5, 0.5)
+        end
+        w:_layoutResizeHandles()
         w.Header.Size = UDim2.new(1, -60, 0, w.IsMobile and 104 or 74)
         if w.IsMobile then
-            w.Title.Position, w.Title.Size = UDim2.fromOffset(46, 0), UDim2.new(1, -150, 0, 56)
+            w.Title.Position, w.Title.Size = UDim2.fromOffset(46, 6), UDim2.new(1, -150, 0, 24)
+            w.Subtitle.Position, w.Subtitle.Size = UDim2.fromOffset(46, 30), UDim2.new(1, -150, 0, 18)
             w.Search.Position, w.Search.Size = UDim2.fromOffset(12, 56), UDim2.new(1, -24, 0, 38)
             w.SearchIcon.Position = UDim2.fromOffset(24, 65)
             drag.Size = UDim2.new(1, -106, 0, 56)
         else
-            w.Title.Position, w.Title.Size = UDim2.fromOffset(60, 0), UDim2.new(1, -355, 1, 0)
+            w.Title.Position, w.Title.Size = UDim2.fromOffset(60, 16), UDim2.new(1, -355, 0, 24)
+            w.Subtitle.Position, w.Subtitle.Size = UDim2.fromOffset(60, 40), UDim2.new(1, -355, 0, 18)
             w.Search.Position, w.Search.Size = UDim2.new(1, -292, 0, 20), UDim2.fromOffset(180, 38)
             w.SearchIcon.Position = UDim2.new(1, -280, 0, 29)
             drag.Size = UDim2.new(1, -295, 1, 0)
@@ -1257,14 +1380,17 @@ function Aero:CreateWindow(options)
             tab.Page.Position = UDim2.fromOffset(80, w.IsMobile and 108 or 82)
             tab.Page.Size = UDim2.new(1, -94, 1, w.IsMobile and -136 or -110)
         end
-        for _, ctrl in ipairs(w._order) do w:_layoutRow(ctrl) end
+        if not resizing then
+            for _, ctrl in ipairs(w._order) do w:_layoutRow(ctrl) end
+        end
         w.ToastHost.Size = UDim2.new(0, math.min(320, math.max(1, size.X - 24)), 1, -24)
         w.Launcher.Position = UDim2.fromOffset(math.clamp(w.Launcher.Position.X.Offset, 4, math.max(4, size.X - 50)),
             math.clamp(w.Launcher.Position.Y.Offset, 4, math.max(4, size.Y - 50)))
         while #w._notices > math.clamp(math.floor((size.Y - 24) / 88), 1, 4) do w:_dismissNotice(w._notices[1]) end
         w:_closePopup()
-        w._drag = nil
+        if not resizing then w._drag = nil end
     end
+    w._fit = fit
     w:_connect(w.Gui:GetPropertyChangedSignal("AbsoluteSize"), fit)
     w:_connect(UIS:GetPropertyChangedSignal("TouchEnabled"), fit)
     w:_connect(UIS:GetPropertyChangedSignal("KeyboardEnabled"), fit)
