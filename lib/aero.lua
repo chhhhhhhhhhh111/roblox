@@ -3,7 +3,7 @@ local UIS = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
 local HttpService = game:GetService("HttpService")
 
-local Aero = { Version = "1.0.0" }
+local Aero = { Version = "2.0.0" }
 local Window = {}
 Window.__index = Window
 local Tab = {}
@@ -86,7 +86,58 @@ local function ring(parent, x, y, w, h, color)
     return f
 end
 
--- Vector icons keep the interface independent of image asset permissions.
+local ICONS = {
+    eye = "visible", target = "goal", user = "user-male-circle", car = "car",
+    search = "search", close = "multiply", save = "save", keyboard = "keyboard",
+    chevron = "chevron-down", pipette = "color-dropper", list = "list",
+    dots = "ellipsis", menu = "menu",
+}
+local iconAssets, iconPending, iconFailures = {}, {}, {}
+local function applyIcon(container, asset)
+    if not container.Parent then return end
+    for _, child in ipairs(container:GetChildren()) do
+        if child:IsA("GuiObject") then child.Visible = false end
+    end
+    new("ImageLabel", { Name = "Icons8", BackgroundTransparency = 1, Image = asset,
+        Size = UDim2.fromScale(1, 1), ImageColor3 = C.Text, ScaleType = Enum.ScaleType.Fit }, container)
+end
+
+local function loadIcon(container, name)
+    local slug = ICONS[name]
+    local customAsset = getcustomasset or getsynasset
+    if not slug or type(customAsset) ~= "function" or type(writefile) ~= "function" then return end
+    if iconAssets[name] then applyIcon(container, iconAssets[name]); return end
+    if iconFailures[name] and os.clock() - iconFailures[name] < 30 then return end
+    if iconPending[name] then table.insert(iconPending[name], container); return end
+    iconPending[name] = { container }
+    task.spawn(function()
+        local ok, asset = pcall(function()
+            local path = "aero-icons8-v1-" .. name .. ".png"
+            if type(isfile) ~= "function" or not isfile(path) then
+                local url = "https://img.icons8.com/ios-glyphs/60/ffffff/" .. slug .. ".png"
+                local send = request or http_request or (syn and syn.request) or (http and http.request)
+                local body
+                if type(send) == "function" then
+                    local response = send({ Url = url, Method = "GET", Headers = {
+                        ["User-Agent"] = "Mozilla/5.0", Referer = "https://icons8.com/",
+                    } })
+                    assert(response and response.StatusCode == 200, "Icons8 request failed")
+                    body = response.Body
+                else body = game:HttpGet(url) end
+                assert(type(body) == "string" and body:sub(1, 8) == "\137PNG\r\n\26\n", "Icons8 returned a non-PNG response")
+                writefile(path, body)
+            end
+            return customAsset(path)
+        end)
+        if ok and type(asset) == "string" and asset ~= "" then
+            iconAssets[name] = asset
+            for _, target in ipairs(iconPending[name]) do applyIcon(target, asset) end
+        else iconFailures[name] = os.clock() end
+        iconPending[name] = nil
+    end)
+end
+
+-- Display a vector fallback immediately; swap it for a cached Icons8 image asynchronously.
 local function icon(parent, name, position)
     local f = frame(parent, { Position = position or UDim2.new(0.5, -10, 0.5, -10), Size = UDim2.fromOffset(20, 20) })
     if name == "eye" then
@@ -124,6 +175,7 @@ local function icon(parent, name, position)
                 Position = UDim2.fromOffset(x, 9), Size = UDim2.fromOffset(2, 2) }), 2)
         end
     end
+    loadIcon(f, name)
     return f
 end
 
@@ -204,7 +256,8 @@ function Window:_openPopup(anchor, width, height, control)
     if same then return nil end
     local p = anchor.AbsolutePosition - self.Root.AbsolutePosition
     local scale = self.Scale.Scale
-    local x = math.clamp(p.X / scale + anchor.AbsoluteSize.X / scale - width, 68, self.Width - width - 10)
+    width = math.min(width, self.Width - 16)
+    local x = math.clamp(p.X / scale + anchor.AbsoluteSize.X / scale - width, 8, self.Width - width - 8)
     local y = p.Y / scale + anchor.AbsoluteSize.Y / scale + 5
     if y + height > self.Height - 8 then y = math.max(8, p.Y / scale - height - 5) end
     local popup = round(frame(self.Overlay, { Name = "Popup", BackgroundTransparency = 0,
@@ -218,6 +271,7 @@ end
 function Window:_bindDrag(object, update)
     self:_connect(object.InputBegan, function(event)
         if event.UserInputType ~= Enum.UserInputType.MouseButton1 and event.UserInputType ~= Enum.UserInputType.Touch then return end
+        if self._drag then return end
         self._drag = { Input = event, Update = update }
         update(event.Position)
     end)
@@ -226,6 +280,8 @@ end
 function Window:SetVisible(visible)
     if self.Destroyed then return end
     self.Root.Visible = visible == true
+    if self.Launcher then self.Launcher.TextColor3 = self.Root.Visible and self.Accent or C.Text end
+    self._drag = nil
     self:_closePopup()
     self:_cancelCapture()
     if not visible then self:_releaseKeys() end
@@ -240,6 +296,7 @@ end
 
 function Window:_releaseKeys()
     for _, ctrl in ipairs(self._keys) do
+        ctrl._touchInput = nil
         if ctrl._down then
             ctrl._down = false
             call(ctrl._trigger, false, ctrl.Value)
@@ -255,18 +312,87 @@ function Window:Destroy()
     for _, tween in pairs(self._tweens) do tween:Cancel() end
     self._connections, self._tweens = {}, {}
     self._drag, self._capture = nil, nil
+    self:_closePopup()
+    self._notices = {}
     if self.Gui and not self._guiDestroying then self.Gui:Destroy() end
     if Aero._windows[self.Id] == self then Aero._windows[self.Id] = nil end
 end
 
+function Window:_layoutToasts()
+    local offset = 0
+    for i = #self._notices, 1, -1 do
+        local notice = self._notices[i]
+        self:_tween(notice.Gui, { Position = UDim2.new(1, 0, 1, -offset) })
+        offset = offset + 88
+    end
+end
+
+function Window:_dismissNotice(notice)
+    local index = table.find(self._notices, notice)
+    if not index then return end
+    table.remove(self._notices, index)
+    local tween = self._tweens[notice.Gui]
+    if tween then tween:Cancel(); self._tweens[notice.Gui] = nil end
+    notice.Gui:Destroy()
+    self:_layoutToasts()
+end
+
 function Window:Notify(message)
     if self.Destroyed then return end
-    self._noticeSerial = (self._noticeSerial or 0) + 1
-    local serial = self._noticeSerial
-    self.Notice.Text, self.Notice.Visible = tostring(message), true
-    task.delay(3, function()
-        if not self.Destroyed and serial == self._noticeSerial then self.Notice.Visible = false end
-    end)
+    local options = type(message) == "table" and message or { Content = tostring(message) }
+    local duration = finite(options.Duration) and math.clamp(options.Duration, 1, 30) or 4
+    local maxCount = math.clamp(math.floor((self.Viewport.AbsoluteSize.Y - 24) / 88), 1, 4)
+    while #self._notices >= maxCount do self:_dismissNotice(self._notices[1]) end
+    local gui = round(frame(self.ToastHost, { Name = "Notification", AnchorPoint = Vector2.new(1, 1),
+        Position = UDim2.new(1, 340, 1, 0), Size = UDim2.new(1, 0, 0, 78),
+        BackgroundTransparency = 0, BackgroundColor3 = C.Popup, ClipsDescendants = true }), 8)
+    stroke(gui, C.Line)
+    frame(gui, { BackgroundTransparency = 0, BackgroundColor3 = self.Accent, Size = UDim2.new(0, 3, 1, 0) })
+    text(gui, options.Title or "Aero", { Position = UDim2.fromOffset(16, 9), Size = UDim2.new(1, -52, 0, 20),
+        Font = Enum.Font.GothamMedium, TextSize = 13 })
+    text(gui, tostring(options.Content or ""), { Position = UDim2.fromOffset(16, 32), Size = UDim2.new(1, -30, 0, 36),
+        TextColor3 = C.Muted, TextSize = 12, TextWrapped = true, TextTruncate = Enum.TextTruncate.None,
+        TextYAlignment = Enum.TextYAlignment.Top })
+    local close = button(gui, "", { Position = UDim2.new(1, -36, 0, 2), Size = UDim2.fromOffset(32, 32) })
+    icon(close, "close")
+    local notice = { Gui = gui }
+    table.insert(self._notices, notice)
+    close.Activated:Connect(function() if not self.Destroyed then self:_dismissNotice(notice) end end)
+    self:_layoutToasts()
+    task.delay(duration, function() if not self.Destroyed then self:_dismissNotice(notice) end end)
+    return notice
+end
+
+function Window:_layoutRow(ctrl)
+    if ctrl._attached then return end
+    local mobile = self.IsMobile
+    local toggle = ctrl.Kind == "Toggle"
+    local height = mobile and (toggle and (ctrl._color and 84 or 56) or (ctrl.Kind == "Label" and 44 or 84)) or ctrl._height
+    ctrl.Gui.Size = UDim2.new(1, 0, 0, height)
+    if mobile then
+        if toggle then
+            ctrl.Label.Position = UDim2.fromOffset(40, 0)
+            ctrl.Label.Size = UDim2.new(1, -48, 0, ctrl._color and 40 or 56)
+            ctrl.Right.Position = UDim2.fromOffset(36, ctrl._color and 40 or 0)
+            ctrl.Right.Size = UDim2.new(1, -44, 0, 40)
+            if ctrl._hit then ctrl._hit.Size = UDim2.new(1, 0, 0, ctrl._color and 40 or 56) end
+        else
+            ctrl.Label.Position = UDim2.fromOffset(8, 0)
+            ctrl.Label.Size = UDim2.new(1, -16, 0, ctrl.Kind == "Label" and 44 or 30)
+            ctrl.Right.Position = UDim2.fromOffset(8, 30)
+            ctrl.Right.Size = UDim2.new(1, -16, 0, 44)
+        end
+    else
+        ctrl.Label.Position = UDim2.fromOffset(toggle and 40 or 36, 0)
+        ctrl.Label.Size = UDim2.new(ctrl.Kind == "Label" and 1 or 0.5, -36, 1, 0)
+        ctrl.Right.Position, ctrl.Right.Size = UDim2.fromScale(0.5, 0), UDim2.fromScale(0.5, 1)
+        if ctrl._hit then ctrl._hit.Size = UDim2.fromScale(0.5, 1) end
+    end
+    if ctrl._separator then
+        ctrl._separator.Position = UDim2.new(0, mobile and 8 or 36, 1, -1)
+        ctrl._separator.Size = UDim2.new(1, mobile and -16 or -36, 0, 1)
+    end
+    if ctrl._render then ctrl:_render() end
 end
 
 function Window:_filter()
@@ -286,7 +412,7 @@ function Window:SelectTab(tab)
     self.ActiveTab = tab
     self.Title.Text = tab.Name
     if self.TitleIcon then self.TitleIcon:Destroy() end
-    self.TitleIcon = icon(self.Header, tab.Icon, UDim2.fromOffset(22, 27))
+    self.TitleIcon = icon(self.Header, tab.Icon, UDim2.fromOffset(self.IsMobile and 14 or 22, self.IsMobile and 18 or 27))
     for _, other in ipairs(self.Tabs) do
         other.Page.Visible = other == tab
         self:_tween(other.Indicator, { BackgroundTransparency = other == tab and 0 or 1 })
@@ -303,13 +429,13 @@ function Window:AddTab(options)
         Size = UDim2.fromOffset(38, 38), BackgroundColor3 = self.Accent, BackgroundTransparency = 1 }), 100)
     icon(tab.Indicator, tab.Icon)
     tab.Page = new("ScrollingFrame", { Name = tab.Name, BackgroundTransparency = 1, BorderSizePixel = 0,
-        Position = UDim2.fromOffset(80, 82), Size = UDim2.new(1, -94, 1, -98), CanvasSize = UDim2.new(),
+        Position = UDim2.fromOffset(80, self.IsMobile and 108 or 82),
+        Size = UDim2.new(1, -94, 1, self.IsMobile and -136 or -110), CanvasSize = UDim2.new(),
         AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollBarThickness = 2, ScrollBarImageColor3 = C.Field,
         Visible = false, ScrollingDirection = Enum.ScrollingDirection.Y }, self.Panel)
     new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, tab.Page)
     new("UIPadding", { PaddingRight = UDim.new(0, 9), PaddingBottom = UDim.new(0, 6) }, tab.Page)
     self:_connect(railButton.Activated, function() self:SelectTab(tab) end)
-    self:_connect(railButton.MouseEnter, function() self:Notify(tab.Name) end)
     self:_connect(tab.Page:GetPropertyChangedSignal("CanvasPosition"), function() self:_closePopup() end)
     table.insert(self.Tabs, tab)
     if not self.ActiveTab then self:SelectTab(tab) end
@@ -323,16 +449,18 @@ function Tab:_row(options, kind, height)
     local id = options.Flag or (self.Name .. "/" .. (options.Name or kind))
     assert(not w.Controls[id], "duplicate control flag: " .. id)
     local ctrl = setmetatable({ Window = w, Tab = self, Kind = kind, Flag = id,
-        Name = options.Name or kind, Callback = options.Callback, Visible = true }, Control)
+        Name = options.Name or kind, Callback = options.Callback, Visible = true,
+        Persistent = options.Save ~= false, _height = height or 56 }, Control)
     ctrl.Gui = frame(self.Page, { Name = ctrl.Name, Size = UDim2.new(1, 0, 0, height or 56), LayoutOrder = #self.Rows + 1 })
     ctrl.Search = ctrl.Name:lower()
-    frame(ctrl.Gui, { BackgroundTransparency = 0, BackgroundColor3 = C.Line,
+    ctrl._separator = frame(ctrl.Gui, { BackgroundTransparency = 0, BackgroundColor3 = C.Line,
         Position = UDim2.new(0, 36, 1, -1), Size = UDim2.new(1, -36, 0, 1) })
     ctrl.Label = text(ctrl.Gui, ctrl.Name, { Position = UDim2.fromOffset(36, 0), Size = UDim2.new(0.5, -36, 1, 0) })
     ctrl.Right = frame(ctrl.Gui, { Position = UDim2.fromScale(0.5, 0), Size = UDim2.fromScale(0.5, 1) })
     w.Controls[id] = ctrl
     table.insert(w._order, ctrl)
     table.insert(self.Rows, ctrl)
+    w:_layoutRow(ctrl)
     w:_filter()
     return ctrl
 end
@@ -366,6 +494,7 @@ function Tab:AddToggle(options)
     local w = self.Window
     ctrl.Label.Position = UDim2.fromOffset(40, 0)
     local hit = button(ctrl.Gui, "", { Size = UDim2.fromScale(0.5, 1) })
+    ctrl._hit = hit
     local box = round(frame(hit, { BackgroundColor3 = w.Accent, Position = UDim2.new(0, 1, 0.5, -9), Size = UDim2.fromOffset(18, 18) }), 5)
     local border = stroke(box, C.Field)
     local check = frame(box, { Size = UDim2.fromScale(1, 1) })
@@ -378,6 +507,7 @@ function Tab:AddToggle(options)
     end
     w:_connect(hit.Activated, function() ctrl:Set(not ctrl.Value) end)
     ctrl:Set(options.Default == true, true)
+    w:_layoutRow(ctrl)
     return ctrl
 end
 
@@ -388,8 +518,8 @@ function Tab:AddSlider(options)
     local min, max, step = options.Min or 0, options.Max or 100, options.Step or 1
     assert(finite(min) and finite(max) and max > min and finite(step) and step > 0, "invalid slider range")
     local valueBox = input(ctrl.Right, "", { BackgroundTransparency = 1, Position = UDim2.new(0, 0, 0.5, -15),
-        Size = UDim2.new(1, -174, 0, 30), TextXAlignment = Enum.TextXAlignment.Right })
-    local hit = button(ctrl.Right, "", { Position = UDim2.new(1, -156, 0.5, -16), Size = UDim2.fromOffset(156, 32) })
+        Size = UDim2.new(0.29, 0, 0, 36), TextXAlignment = Enum.TextXAlignment.Right })
+    local hit = button(ctrl.Right, "", { Position = UDim2.new(0.36, 0, 0.5, -22), Size = UDim2.new(0.64, 0, 0, 44) })
     local track = round(frame(hit, { Position = UDim2.new(0, 0, 0.5, -2), Size = UDim2.new(1, 0, 0, 4),
         BackgroundTransparency = 0, BackgroundColor3 = C.Field }), 10)
     local fill = round(frame(track, { BackgroundTransparency = 0, BackgroundColor3 = w.Accent, Size = UDim2.fromScale(0, 1) }), 10)
@@ -450,8 +580,25 @@ function Tab:AddDropdown(options)
         hit.Text = label ~= "" and label or "None"
         if self._refresh then self._refresh() end
     end
+    function ctrl:SetOptions(values)
+        local nextItems, nextSeen = copy(values), {}
+        assert(type(nextItems) == "table", "dropdown options must be an array")
+        for _, item in ipairs(nextItems) do
+            assert(type(item) == "string" and not nextSeen[item], "dropdown options must be unique strings")
+            nextSeen[item] = true
+        end
+        if w._popupControl == self then w:_closePopup() end
+        items, seen = nextItems, nextSeen
+        local selected
+        if options.Multi then
+            selected = {}
+            for _, item in ipairs(self.Value) do if seen[item] then table.insert(selected, item) end end
+        else selected = seen[self.Value] and self.Value or "" end
+        self:Set(selected, true)
+        return self
+    end
     w:_connect(hit.Activated, function()
-        local popup = w:_openPopup(ctrl.Right, 240, math.min(238, #items * 32 + 12), ctrl)
+        local popup = w:_openPopup(ctrl.Right, 240, math.min(276, #items * (w.IsMobile and 44 or 32) + 12), ctrl)
         ctrl._refresh = nil
         if not popup then return end
         local scroll = new("ScrollingFrame", { BackgroundTransparency = 1, BorderSizePixel = 0,
@@ -469,7 +616,7 @@ function Tab:AddDropdown(options)
         end
         ctrl._refresh = refresh
         for index, item in ipairs(items) do
-            local b = round(button(scroll, "   " .. item, { Size = UDim2.new(1, -4, 0, 32), LayoutOrder = index,
+            local b = round(button(scroll, "   " .. item, { Size = UDim2.new(1, -4, 0, w.IsMobile and 44 or 32), LayoutOrder = index,
                 TextXAlignment = Enum.TextXAlignment.Left, BackgroundColor3 = C.Field }), 4)
             buttons[item] = b
             -- Popup-local signals die with the popup, not with the window.
@@ -499,18 +646,32 @@ function Tab:AddKeybind(options)
     local hit = button(ctrl.Right, "", { TextXAlignment = Enum.TextXAlignment.Right, Size = UDim2.new(1, 0, 1, 0) })
     icon(ctrl.Right, "keyboard", UDim2.new(0, 0, 0.5, -10))
     function ctrl:_normalize(v) return normalizeKey(v) end
-    function ctrl:_render() hit.Text = keyName(self.Value) end
+    function ctrl:_render()
+        hit.Text = w.IsMobile and (self.Mode == "Hold" and "Hold to activate" or "Tap to activate") or keyName(self.Value)
+    end
     -- Changing a held binding must release its old action first.
     local baseSet = ctrl.Set
     function ctrl:Set(v, silent)
         local normalized = self:_normalize(v)
         if self._down then self._down = false; call(self._trigger, false, self.Value) end
+        self._touchInput = nil
         return baseSet(self, normalized, silent)
     end
     w:_connect(hit.Activated, function()
+        if w.IsMobile then
+            if ctrl.Mode == "Toggle" then ctrl._down = not ctrl._down; call(ctrl._trigger, ctrl._down, ctrl.Value)
+            elseif ctrl.Mode == "Press" then call(ctrl._trigger, true, ctrl.Value) end
+            return
+        end
         w:_cancelCapture()
         w._capture = ctrl
         hit.Text = "press a key..."
+    end)
+    w:_connect(hit.InputBegan, function(event)
+        if w.IsMobile and ctrl.Mode == "Hold" and event.UserInputType == Enum.UserInputType.Touch and not ctrl._down then
+            ctrl._down, ctrl._touchInput = true, event
+            call(ctrl._trigger, true, ctrl.Value)
+        end
     end)
     table.insert(w._keys, ctrl)
     ctrl:Set(options.Default or Enum.KeyCode.Unknown, true)
@@ -536,6 +697,7 @@ local function addColorPicker(tab, options, owner)
         table.remove(tab.Rows)
         owner.Search = owner.Search .. " " .. ctrl.Name:lower()
         ctrl._attached = true
+        ctrl._separator = nil
     end
     local hit = button(ctrl.Right, "", { TextXAlignment = Enum.TextXAlignment.Right, TextSize = 12 })
     local swatch = round(frame(hit, { Position = UDim2.new(0, 6, 0.5, -7), Size = UDim2.fromOffset(14, 14), BackgroundTransparency = 0 }), 100)
@@ -632,6 +794,7 @@ local function addColorPicker(tab, options, owner)
         ctrl._refresh()
     end)
     ctrl:Set(colorValue(options.Default or w.Accent, options.Alpha), true)
+    if owner then owner._color = ctrl; w:_layoutRow(owner) end
     return ctrl
 end
 
@@ -677,7 +840,7 @@ function Window:GetConfig()
         elseif ctrl.Kind == "Keybind" then
             value = (value.EnumType == Enum.KeyCode and "KeyCode." or "UserInputType.") .. value.Name
         end
-        if value ~= nil then values[ctrl.Flag] = value end
+        if value ~= nil and ctrl.Persistent then values[ctrl.Flag] = value end
     end
     return HttpService:JSONEncode({ Version = 1, Values = values })
 end
@@ -690,7 +853,7 @@ function Window:LoadConfig(json, silent)
         local staged = {}
         for _, ctrl in ipairs(self._order) do
             local value = data.Values[ctrl.Flag]
-            if value ~= nil and ctrl._normalize then
+            if value ~= nil and ctrl._normalize and ctrl.Persistent then
                 if ctrl.Kind == "ColorPicker" then
                     assert(type(value) == "table" and type(value.Hex) == "string" and value.Hex:match("^%x%x%x%x%x%x$"), "invalid config color")
                     value = { Color = Color3.fromHex(value.Hex), Alpha = value.Alpha }
@@ -727,16 +890,190 @@ function Window:LoadConfigFile(path, silent)
     return self:LoadConfig(result, silent)
 end
 
+local function profileName(name)
+    assert(type(name) == "string", "profile name must be a string")
+    name = name:match("^%s*(.-)%s*$")
+    assert(#name > 0 and #name <= 96, "profile name must contain 1–96 bytes")
+    assert(name:sub(1, 1) ~= "." and not name:find('[<>:"/\\|?*%c]')
+        and not name:find("[%. ]$"), "invalid characters in profile name")
+    local base = name:match("^([^%.]+)"):upper()
+    assert(base ~= "CON" and base ~= "PRN" and base ~= "AUX" and base ~= "NUL"
+        and not base:match("^COM[1-9]$") and not base:match("^LPT[1-9]$"), "reserved profile name")
+    return name
+end
+
+local function configFolder(path)
+    assert(type(path) == "string" and #path > 0, "invalid config folder")
+    path = path:gsub("\\", "/"):gsub("/+$", "")
+    assert(#path > 0 and path:sub(1, 1) ~= "/" and not path:find("//", 1, true), "config folder must be relative")
+    for part in path:gmatch("[^/]+") do profileName(part) end
+    return path
+end
+
+function Window:_profilePath(name)
+    return self.ConfigFolder .. "/" .. profileName(name) .. ".json"
+end
+
+function Window:_ensureProfileFolder()
+    assert(type(isfolder) == "function" and type(makefolder) == "function", "executor folder APIs are unavailable")
+    local current = ""
+    for part in self.ConfigFolder:gmatch("[^/]+") do
+        current = current == "" and part or current .. "/" .. part
+        if not isfolder(current) then makefolder(current) end
+    end
+end
+
+function Window:ListProfiles()
+    local ok, result = pcall(function()
+        assert(type(listfiles) == "function" and type(isfolder) == "function", "executor listfiles/isfolder are unavailable")
+        if not isfolder(self.ConfigFolder) then return {} end
+        local names, seen = {}, {}
+        for _, path in ipairs(listfiles(self.ConfigFolder)) do
+            local normalized = path:gsub("\\", "/")
+            local name = normalized:match("([^/]+)%.[jJ][sS][oO][nN]$")
+            local valid = name and pcall(profileName, name)
+            if valid and not seen[name:lower()] and (type(isfile) ~= "function" or isfile(path)) then
+                table.insert(names, name)
+                seen[name:lower()] = true
+            end
+        end
+        table.sort(names, function(a, b) return a:lower() < b:lower() end)
+        return names
+    end)
+    if ok then return result end
+    return {}, tostring(result)
+end
+
+function Window:RefreshProfiles()
+    local names, err = self:ListProfiles()
+    if self._configUI then
+        self._configUI.List:SetOptions(names)
+        local selected = table.find(names, self.SelectedProfile) and self.SelectedProfile or ""
+        self.SelectedProfile = selected ~= "" and selected or nil
+        self._configUI.List:Set(selected, true)
+        self._configUI.Status.Label.Text = err or (#names .. " saved profiles • " .. (selected ~= "" and selected or "none selected"))
+    end
+    return names, err
+end
+
+function Window:CreateProfile(name)
+    local ok, err = pcall(function()
+        assert(not self.Destroyed, "window destroyed")
+        name = profileName(name)
+        self:_ensureProfileFolder()
+        assert(type(isfile) == "function", "executor isfile is unavailable")
+        local path = self:_profilePath(name)
+        assert(not isfile(path), "profile already exists")
+        local saved, failure = self:SaveConfig(path)
+        assert(saved, failure)
+        self.SelectedProfile = name
+        self:RefreshProfiles()
+    end)
+    if ok then return true end
+    return false, tostring(err)
+end
+
+function Window:SaveProfile(name)
+    local ok, err = pcall(function()
+        assert(not self.Destroyed, "window destroyed")
+        name = profileName(name or self.SelectedProfile)
+        local path = self:_profilePath(name)
+        assert(type(isfile) == "function" and isfile(path), "select an existing profile or create one first")
+        local saved, failure = self:SaveConfig(path)
+        assert(saved, failure)
+        self.SelectedProfile = name
+        self:RefreshProfiles()
+    end)
+    if ok then return true end
+    return false, tostring(err)
+end
+
+function Window:LoadProfile(name, silent)
+    local ok, err = pcall(function()
+        assert(not self.Destroyed, "window destroyed")
+        name = profileName(name or self.SelectedProfile)
+        local loaded, failure = self:LoadConfigFile(self:_profilePath(name), silent)
+        assert(loaded, failure)
+        if self.Destroyed then return end
+        self.SelectedProfile = name
+        self:RefreshProfiles()
+    end)
+    if ok then return true end
+    return false, tostring(err)
+end
+
+function Window:DeleteProfile(name)
+    local ok, err = pcall(function()
+        assert(not self.Destroyed, "window destroyed")
+        name = profileName(name or self.SelectedProfile)
+        local path = self:_profilePath(name)
+        assert(type(isfile) == "function" and isfile(path), "profile not found")
+        assert(type(delfile) == "function", "executor delfile is unavailable")
+        delfile(path)
+        if self.SelectedProfile == name then self.SelectedProfile = nil end
+        self:RefreshProfiles()
+    end)
+    if ok then return true end
+    return false, tostring(err)
+end
+
+function Window:AddConfigTab(options)
+    if self._configUI then return self._configUI.Tab end
+    options = options or {}
+    local tab = self:AddTab({ Name = options.Name or "Config", Icon = "list" })
+    local nameBox = tab:AddTextbox({ Name = "New profile name", Flag = "__aero.profile.name", Save = false,
+        Placeholder = "My configuration", MaxLength = 96 })
+    local selected = tab:AddDropdown({ Name = "Saved profiles", Flag = "__aero.profile.selected", Save = false,
+        Options = {}, Default = "", Callback = function(name)
+            self.SelectedProfile = name ~= "" and name or nil
+            self._deleteConfirmation = nil
+        end })
+    local function report(ok, err, success) self:Notify(ok and success or err) end
+    tab:AddButton({ Name = "Create profile", Text = "Create", Callback = function()
+        local ok, err = self:CreateProfile(nameBox:Get()); report(ok, err, "Profile created")
+    end })
+    tab:AddButton({ Name = "Save selected", Text = "Save", Callback = function()
+        local ok, err = self:SaveProfile(); report(ok, err, "Profile saved")
+    end })
+    tab:AddButton({ Name = "Load selected", Text = "Load", Callback = function()
+        local ok, err = self:LoadProfile(); report(ok, err, "Profile loaded")
+    end })
+    tab:AddButton({ Name = "Delete selected", Text = "Delete", Callback = function()
+        if not self.SelectedProfile then self:Notify("Select a profile first"); return end
+        local confirmation = self._deleteConfirmation
+        if not confirmation or confirmation.Name ~= self.SelectedProfile or os.clock() > confirmation.Expires then
+            self._deleteConfirmation = { Name = self.SelectedProfile, Expires = os.clock() + 4 }
+            self:Notify("Press Delete again within 4 seconds: " .. self.SelectedProfile)
+            return
+        end
+        self._deleteConfirmation = nil
+        local ok, err = self:DeleteProfile(); report(ok, err, "Profile deleted")
+    end })
+    tab:AddButton({ Name = "Refresh profiles", Text = "Refresh", Callback = function()
+        local _, err = self:RefreshProfiles(); self:Notify(err or "Profile list refreshed")
+    end })
+    local status = tab:AddLabel("Loading profile list...")
+    tab:AddLabel("Icons by Icons8 • icons8.com")
+    self._configUI = { Tab = tab, Name = nameBox, List = selected, Status = status }
+    self:RefreshProfiles()
+    return tab
+end
+
 Aero._windows = {}
 
 function Aero:CreateWindow(options)
     options = options or {}
     local id = options.Id or "AeroUI"
+    local device = options.Device or "Auto"
+    assert(device == "Auto" or device == "PC" or device == "Phone", "Device must be Auto, PC or Phone")
+    local folderId = tostring(id):gsub("[^%w_%-]", "_")
     if self._windows[id] then self._windows[id]:Destroy() end
     local w = setmetatable({ Id = id, Width = options.Width or 620, Height = options.Height or 450,
         Accent = options.Accent or C.Accent, ConfigFile = options.ConfigFile or "aero-config.json",
+        ConfigFolder = configFolder(options.ConfigFolder or ("Aero/configs/" .. folderId)),
+        Device = device, IsMobile = false, _baseWidth = options.Width or 620, _baseHeight = options.Height or 450,
         ToggleKey = normalizeKey(options.ToggleKey or Enum.KeyCode.Insert),
-        Tabs = {}, Controls = {}, Flags = {}, _connections = {}, _keys = {}, _order = {},
+        Tabs = {}, Controls = {}, Flags = {}, _connections = {}, _keys = {}, _order = {}, _notices = {},
         _tweens = setmetatable({}, { __mode = "k" }) }, Window)
     assert(w.Width >= 580 and w.Height >= 350, "minimum window size is 580 x 350")
     local player = Players.LocalPlayer
@@ -754,7 +1091,8 @@ function Aero:CreateWindow(options)
     w.Gui = new("ScreenGui", { Name = id, ResetOnSpawn = false, IgnoreGuiInset = true,
         DisplayOrder = options.DisplayOrder or 100, ZIndexBehavior = Enum.ZIndexBehavior.Sibling }, parent)
     w.Gui:SetAttribute("AeroUI", true)
-    w.Root = frame(w.Gui, { Name = "Root", AnchorPoint = Vector2.new(0.5, 0.5),
+    w.Viewport = frame(w.Gui, { Name = "SafeViewport", Size = UDim2.fromScale(1, 1) })
+    w.Root = frame(w.Viewport, { Name = "Root", AnchorPoint = Vector2.new(0.5, 0.5),
         Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(w.Width, w.Height) })
     w.Scale = new("UIScale", { Scale = 1 }, w.Root)
     -- Layered low-opacity outlines produce a soft shadow without texture downloads.
@@ -778,21 +1116,48 @@ function Aero:CreateWindow(options)
         TextXAlignment = Enum.TextXAlignment.Left, TextSize = 12 })
     round(w.Search, 100)
     new("UIPadding", { PaddingLeft = UDim.new(0, 40), PaddingRight = UDim.new(0, 12) }, w.Search)
-    icon(w.Header, "search", UDim2.new(1, -280, 0, 29))
+    w.SearchIcon = icon(w.Header, "search", UDim2.new(1, -280, 0, 29))
     local save = round(button(w.Header, "", { BackgroundTransparency = 0, BackgroundColor3 = C.Field,
         Position = UDim2.new(1, -102, 0, 20), Size = UDim2.fromOffset(38, 38) }), 100)
     icon(save, "save")
     local close = button(w.Header, "", { Position = UDim2.new(1, -51, 0, 20), Size = UDim2.fromOffset(36, 38) })
     icon(close, "close")
+    w.SaveButton, w.CloseButton, w.HeaderDrag = save, close, drag
     w.Overlay = frame(w.Root, { Name = "Overlay", Size = UDim2.fromScale(1, 1), ZIndex = 50 })
-    w.Notice = round(text(w.Root, "", { Position = UDim2.new(0, 60, 1, 12), Size = UDim2.new(1, -60, 0, 32),
-        BackgroundTransparency = 0, BackgroundColor3 = C.Popup, TextXAlignment = Enum.TextXAlignment.Center,
-        TextSize = 12, Visible = false, ZIndex = 100 }), 6)
+    w.Credit = text(w.Panel, "Icons by Icons8 • icons8.com", { Position = UDim2.new(0, 80, 1, -25),
+        Size = UDim2.new(1, -94, 0, 18), TextColor3 = C.Muted, TextSize = 10 })
+    w.ToastHost = frame(w.Viewport, { Name = "Notifications", AnchorPoint = Vector2.new(1, 1),
+        Position = UDim2.new(1, -12, 1, -12), Size = UDim2.new(0, 320, 1, -24), ZIndex = 200 })
+    w.Launcher = round(button(w.Viewport, "A", { Name = "MenuToggle", BackgroundTransparency = 0,
+        BackgroundColor3 = C.Popup, Position = UDim2.fromOffset(12, 88), Size = UDim2.fromOffset(46, 46),
+        TextSize = 20, Font = Enum.Font.GothamBold, TextColor3 = w.Accent, ZIndex = 150 }), 14)
+    stroke(w.Launcher, w.Accent)
+    w:_bindDrag(w.Launcher, function(p)
+        local active = w._drag
+        if not active.Start then
+            active.Start, active.Origin = p, w.Launcher.Position
+            w._launcherMoved = false
+        end
+        local dx, dy = p.X - active.Start.X, p.Y - active.Start.Y
+        if dx * dx + dy * dy >= 36 then w._launcherMoved = true end
+        local screen = w.Viewport.AbsoluteSize
+        w.Launcher.Position = UDim2.fromOffset(math.clamp(active.Origin.X.Offset + dx, 4, math.max(4, screen.X - 50)),
+            math.clamp(active.Origin.Y.Offset + dy, 4, math.max(4, screen.Y - 50)))
+    end)
+    w:_connect(w.Launcher.Activated, function()
+        if not w._launcherMoved then w:SetVisible(not w.Root.Visible) end
+    end)
     w:_connect(w.Gui.Destroying, function() w._guiDestroying = true; w:Destroy() end)
     w:_connect(w.Search:GetPropertyChangedSignal("Text"), function() w:_filter() end)
     w:_connect(close.Activated, function() w:SetVisible(false) end)
     w:_connect(save.Activated, function()
-        local ok, err = w:SaveConfig()
+        if not w.SelectedProfile then
+            local tab = w:AddConfigTab()
+            w:SelectTab(tab)
+            w:Notify("Create or select a configuration profile")
+            return
+        end
+        local ok, err = w:SaveProfile()
         w:Notify(ok and "Configuration saved" or err)
     end)
     w:_bindDrag(drag, function(p)
@@ -800,7 +1165,7 @@ function Aero:CreateWindow(options)
         if not active.Start then active.Start, active.Position = p, w.Root.Position end
         local delta = p - active.Start
         local start = active.Position
-        local screen = w.Gui.AbsoluteSize
+        local screen = w.Viewport.AbsoluteSize
         local halfW, halfH = w.Width * w.Scale.Scale / 2, w.Height * w.Scale.Scale / 2
         local x = start.X.Scale * screen.X + start.X.Offset + delta.X
         local y = start.Y.Scale * screen.Y + start.Y.Offset + delta.Y
@@ -849,19 +1214,60 @@ function Aero:CreateWindow(options)
             and w._drag.Input.UserInputType == Enum.UserInputType.MouseButton1)) then w._drag = nil end
         local key = event.KeyCode ~= Enum.KeyCode.Unknown and event.KeyCode or event.UserInputType
         for _, ctrl in ipairs(w._keys) do
-            if ctrl.Mode == "Hold" and ctrl.Value == key and ctrl._down then
-                ctrl._down = false; call(ctrl._trigger, false, key)
+            if ctrl.Mode == "Hold" and (ctrl.Value == key or ctrl._touchInput == event) and ctrl._down then
+                ctrl._down = false; call(ctrl._trigger, false, ctrl.Value)
+                ctrl._touchInput = nil
             end
         end
     end)
     w:_connect(UIS.WindowFocusReleased, function() w._drag = nil; w:_releaseKeys(); w:_cancelCapture() end)
     local function fit()
-        local size = w.Gui.AbsoluteSize
-        w.Scale.Scale = math.max(0.1, math.min(options.Scale or 1, (size.X - 24) / w.Width, (size.Y - 48) / w.Height))
+        local full = w.Gui.AbsoluteSize
+        local topLeft, bottomRight = Vector2.new(0, 0), Vector2.new(0, 0)
+        pcall(function() topLeft, bottomRight = game:GetService("GuiService"):GetGuiInset() end)
+        w.Viewport.Position = UDim2.fromOffset(topLeft.X, topLeft.Y)
+        w.Viewport.Size = UDim2.new(1, -topLeft.X - bottomRight.X, 1, -topLeft.Y - bottomRight.Y)
+        local size = Vector2.new(math.max(1, full.X - topLeft.X - bottomRight.X), math.max(1, full.Y - topLeft.Y - bottomRight.Y))
+        local mobile = device == "Phone" or (device == "Auto" and UIS.TouchEnabled and (not UIS.KeyboardEnabled or size.X < 700))
+        if mobile ~= w.IsMobile then w:_releaseKeys(); w:_cancelCapture() end
+        w.IsMobile = mobile == true
+        if w.IsMobile then
+            w.Width = math.max(280, math.min(size.X > size.Y and 620 or 420, size.X - 24))
+            w.Height = math.max(320, math.min(options.MobileHeight or 640, size.Y - 24))
+        else w.Width, w.Height = w._baseWidth, w._baseHeight end
+        w.Root.Size = UDim2.fromOffset(w.Width, w.Height)
+        w.Scale.Scale = math.max(0.1, math.min(options.Scale or 1, (size.X - 24) / w.Width, (size.Y - 24) / w.Height))
         w.Root.Position = UDim2.fromScale(0.5, 0.5)
+        w.Header.Size = UDim2.new(1, -60, 0, w.IsMobile and 104 or 74)
+        if w.IsMobile then
+            w.Title.Position, w.Title.Size = UDim2.fromOffset(46, 0), UDim2.new(1, -150, 0, 56)
+            w.Search.Position, w.Search.Size = UDim2.fromOffset(12, 56), UDim2.new(1, -24, 0, 38)
+            w.SearchIcon.Position = UDim2.fromOffset(24, 65)
+            drag.Size = UDim2.new(1, -106, 0, 56)
+        else
+            w.Title.Position, w.Title.Size = UDim2.fromOffset(60, 0), UDim2.new(1, -355, 1, 0)
+            w.Search.Position, w.Search.Size = UDim2.new(1, -292, 0, 20), UDim2.fromOffset(180, 38)
+            w.SearchIcon.Position = UDim2.new(1, -280, 0, 29)
+            drag.Size = UDim2.new(1, -295, 1, 0)
+        end
+        save.Position = UDim2.new(1, -102, 0, w.IsMobile and 9 or 20)
+        close.Position = UDim2.new(1, -51, 0, w.IsMobile and 9 or 20)
+        if w.TitleIcon then w.TitleIcon.Position = UDim2.fromOffset(w.IsMobile and 14 or 22, w.IsMobile and 18 or 27) end
+        for _, tab in ipairs(w.Tabs) do
+            tab.Page.Position = UDim2.fromOffset(80, w.IsMobile and 108 or 82)
+            tab.Page.Size = UDim2.new(1, -94, 1, w.IsMobile and -136 or -110)
+        end
+        for _, ctrl in ipairs(w._order) do w:_layoutRow(ctrl) end
+        w.ToastHost.Size = UDim2.new(0, math.min(320, math.max(1, size.X - 24)), 1, -24)
+        w.Launcher.Position = UDim2.fromOffset(math.clamp(w.Launcher.Position.X.Offset, 4, math.max(4, size.X - 50)),
+            math.clamp(w.Launcher.Position.Y.Offset, 4, math.max(4, size.Y - 50)))
+        while #w._notices > math.clamp(math.floor((size.Y - 24) / 88), 1, 4) do w:_dismissNotice(w._notices[1]) end
         w:_closePopup()
+        w._drag = nil
     end
     w:_connect(w.Gui:GetPropertyChangedSignal("AbsoluteSize"), fit)
+    w:_connect(UIS:GetPropertyChangedSignal("TouchEnabled"), fit)
+    w:_connect(UIS:GetPropertyChangedSignal("KeyboardEnabled"), fit)
     fit()
     self._windows[id] = w
     return w
