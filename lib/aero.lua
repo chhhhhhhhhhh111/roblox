@@ -3,7 +3,7 @@ local UIS = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
 local HttpService = game:GetService("HttpService")
 
-local Aero = { Version = "2.0.0" }
+local Aero = { Version = "1.0.0" }
 local Window = {}
 Window.__index = Window
 local Tab = {}
@@ -203,7 +203,6 @@ function Window:SetTitle(value)
     self.Name = windowName(value)
     self.Title.Text = self.Name
     self.Launcher.Text = self.Name:sub(1, (utf8.offset(self.Name, 2) or (#self.Name + 1)) - 1):upper()
-    if self._configUI and self._configUI.Title then self._configUI.Title:Set(self.Name, true) end
     return self
 end
 
@@ -211,7 +210,6 @@ function Window:SetScale(value)
     assert(not self.Destroyed and finite(value) and value >= 0.5 and value <= 2, "scale must be between 0.5 and 2")
     self._requestedScale = value
     self._fit()
-    if self._configUI and self._configUI.Scale then self._configUI.Scale:Set(value, true) end
     return self
 end
 
@@ -221,6 +219,36 @@ function Window:SetSize(width, height)
     if self.IsMobile then self._mobileWidth, self._mobileHeight = width, height
     else self._baseWidth, self._baseHeight = width, height end
     self._fit()
+    return self
+end
+
+function Window:_accent(object, property, resolve)
+    local properties = self._accentTargets[object] or {}
+    properties[property] = resolve or true
+    self._accentTargets[object] = properties
+    object[property] = resolve and resolve() or self.Accent
+    return object
+end
+
+function Window:SetAccent(color)
+    assert(not self.Destroyed and typeof(color) == "Color3", "accent must be a Color3")
+    assert(finite(color.R) and finite(color.G) and finite(color.B), "accent must contain finite channels")
+    self.Accent = Color3.new(math.clamp(color.R, 0, 1), math.clamp(color.G, 0, 1), math.clamp(color.B, 0, 1))
+    for object, properties in pairs(self._accentTargets) do
+        if object.Parent then
+            for property, resolve in pairs(properties) do
+                object[property] = type(resolve) == "function" and resolve() or self.Accent
+            end
+        else self._accentTargets[object] = nil end
+    end
+    if self._popupControl and self._popupControl._refresh then self._popupControl._refresh() end
+    local picker = self._configUI and self._configUI.Accent
+    if picker then
+        local current = picker.Value.Color
+        if current.R ~= self.Accent.R or current.G ~= self.Accent.G or current.B ~= self.Accent.B then
+            picker:Set({ Color = self.Accent, Alpha = 1 }, true)
+        end
+    end
     return self
 end
 
@@ -411,6 +439,7 @@ function Window:Destroy()
     for _, connection in ipairs(self._connections) do connection:Disconnect() end
     for _, tween in pairs(self._tweens) do tween:Cancel() end
     self._connections, self._tweens = {}, {}
+    self._accentTargets = {}
     self._drag, self._capture = nil, nil
     self:_closePopup()
     self._notices = {}
@@ -447,7 +476,7 @@ function Window:Notify(message)
         Position = UDim2.new(1, 340, 1, 0), Size = UDim2.new(1, 0, 0, 78),
         BackgroundTransparency = 0, BackgroundColor3 = C.Popup, ClipsDescendants = true }), 8)
     stroke(gui, C.Line)
-    frame(gui, { BackgroundTransparency = 0, BackgroundColor3 = self.Accent, Size = UDim2.new(0, 3, 1, 0) })
+    self:_accent(frame(gui, { BackgroundTransparency = 0, Size = UDim2.new(0, 3, 1, 0) }), "BackgroundColor3")
     text(gui, options.Title or self.Name, { Position = UDim2.fromOffset(16, 9), Size = UDim2.new(1, -52, 0, 20),
         Font = Enum.Font.GothamMedium, TextSize = 13 })
     text(gui, tostring(options.Content or ""), { Position = UDim2.fromOffset(16, 32), Size = UDim2.new(1, -30, 0, 36),
@@ -527,6 +556,7 @@ function Window:AddTab(options)
     local railButton = button(self.TabList, "", { Size = UDim2.fromOffset(58, 50), LayoutOrder = #self.Tabs + 1 })
     tab.Indicator = round(frame(railButton, { Position = UDim2.new(0.5, -19, 0.5, -19),
         Size = UDim2.fromOffset(38, 38), BackgroundColor3 = self.Accent, BackgroundTransparency = 1 }), 100)
+    self:_accent(tab.Indicator, "BackgroundColor3")
     icon(tab.Indicator, tab.Icon)
     tab.Page = new("ScrollingFrame", { Name = tab.Name, BackgroundTransparency = 1, BorderSizePixel = 0,
         Position = UDim2.fromOffset(80, self.IsMobile and 108 or 82),
@@ -597,6 +627,8 @@ function Tab:AddToggle(options)
     ctrl._hit = hit
     local box = round(frame(hit, { BackgroundColor3 = w.Accent, Position = UDim2.new(0, 1, 0.5, -9), Size = UDim2.fromOffset(18, 18) }), 5)
     local border = stroke(box, C.Field)
+    w:_accent(box, "BackgroundColor3")
+    w:_accent(border, "Color", function() return ctrl.Value and w.Accent or C.Field end)
     local check = frame(box, { Size = UDim2.fromScale(1, 1) })
     line(check, 5, 9, 8, 12, C.Background, 1.6); line(check, 8, 12, 13, 6, C.Background, 1.6)
     function ctrl:_normalize(v) assert(type(v) == "boolean", "toggle expects boolean"); return v end
@@ -625,6 +657,8 @@ function Tab:AddSlider(options)
     local fill = round(frame(track, { BackgroundTransparency = 0, BackgroundColor3 = w.Accent, Size = UDim2.fromScale(0, 1) }), 10)
     local knob = round(frame(track, { AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(14, 14),
         Position = UDim2.fromScale(0, 0.5), BackgroundTransparency = 0, BackgroundColor3 = w.Accent }), 20)
+    w:_accent(fill, "BackgroundColor3")
+    w:_accent(knob, "BackgroundColor3")
     round(frame(knob, { BackgroundTransparency = 0, BackgroundColor3 = C.Background,
         Position = UDim2.fromOffset(5, 5), Size = UDim2.fromOffset(4, 4) }), 10)
     function ctrl:_normalize(v)
@@ -802,7 +836,11 @@ local function addColorPicker(tab, options, owner)
     local hit = button(ctrl.Right, "", { TextXAlignment = Enum.TextXAlignment.Right, TextSize = 12 })
     local swatch = round(frame(hit, { Position = UDim2.new(0, 6, 0.5, -7), Size = UDim2.fromOffset(14, 14), BackgroundTransparency = 0 }), 100)
     icon(hit, "pipette", UDim2.new(0, 28, 0.5, -10))
-    function ctrl:_normalize(v) return colorValue(v) end
+    function ctrl:_normalize(v)
+        local value = colorValue(v)
+        if options.Opacity == false then value.Alpha = 1 end
+        return value
+    end
     function ctrl:_render()
         swatch.BackgroundColor3 = self.Value.Color
         swatch.BackgroundTransparency = 1 - self.Value.Alpha
@@ -813,7 +851,7 @@ local function addColorPicker(tab, options, owner)
         function ctrl:SetVisible(v) owner:SetVisible(v); return self end
     end
     w:_connect(hit.Activated, function()
-        local popup = w:_openPopup(hit, 256, 270, ctrl)
+        local popup = w:_openPopup(hit, 256, options.Opacity == false and 248 or 270, ctrl)
         ctrl._refresh = nil
         if not popup then return end
         text(popup, options.Name or "Color", { Position = UDim2.fromOffset(14, 4), Size = UDim2.new(1, -28, 0, 30), TextSize = 12 })
@@ -839,6 +877,10 @@ local function addColorPicker(tab, options, owner)
             BackgroundTransparency = 0, BackgroundColor3 = C.Text })
         local hex = input(popup, "RRGGBB", { Position = UDim2.fromOffset(14, 234), Size = UDim2.fromOffset(144, 25) })
         local opacity = input(popup, "100%", { Position = UDim2.fromOffset(166, 234), Size = UDim2.fromOffset(76, 25) })
+        if options.Opacity == false then
+            alpha.Visible, opacity.Visible = false, false
+            hex.Position, hex.Size = UDim2.fromOffset(14, 211), UDim2.fromOffset(228, 25)
+        end
         local h, s, v = ctrl.Value.Color:ToHSV()
         ctrl._refresh = function()
             if not popup.Parent then return end
@@ -1121,17 +1163,13 @@ function Window:AddConfigTab(options)
     if self._configUI then return self._configUI.Tab end
     options = options or {}
     local tab = self:AddTab({ Name = options.Name or "Config", Icon = "list" })
-    local title = tab:AddTextbox({ Name = "Interface name", Flag = "__aero.ui.title", Save = false,
-        Default = self.Name, MaxLength = 256, Callback = function(value)
-            local ok, err = pcall(function() self:SetTitle(value) end)
-            if not ok then
-                self._configUI.Title:Set(self.Name, true)
-                self:Notify(err)
-            end
-        end })
-    local scale = tab:AddSlider({ Name = "Interface scale", Flag = "__aero.ui.scale", Save = false,
-        Min = 0.5, Max = 2, Step = 0.05, Default = self._requestedScale, Suffix = "x",
-        Callback = function(value) self:SetScale(value) end })
+    local accent = tab:AddColorPicker({ Name = "Accent color", Flag = "__aero.ui.accent",
+        Default = self.Accent, Opacity = false })
+    local renderAccent = accent._render
+    function accent:_render()
+        renderAccent(self)
+        self.Window:SetAccent(self.Value.Color)
+    end
     local nameBox = tab:AddTextbox({ Name = "New profile name", Flag = "__aero.profile.name", Save = false,
         Placeholder = "My configuration", MaxLength = 96 })
     local selected = tab:AddDropdown({ Name = "Saved profiles", Flag = "__aero.profile.selected", Save = false,
@@ -1164,7 +1202,7 @@ function Window:AddConfigTab(options)
         local _, err = self:RefreshProfiles(); self:Notify(err or "Profile list refreshed")
     end })
     local status = tab:AddLabel("Loading profile list...")
-    self._configUI = { Tab = tab, Name = nameBox, List = selected, Status = status, Title = title, Scale = scale }
+    self._configUI = { Tab = tab, Name = nameBox, List = selected, Status = status, Accent = accent }
     self:RefreshProfiles()
     return tab
 end
@@ -1187,6 +1225,7 @@ function Aero:CreateWindow(options)
         Device = device, IsMobile = false, _baseWidth = options.Width or 620, _baseHeight = options.Height or 450,
         ToggleKey = normalizeKey(options.ToggleKey or Enum.KeyCode.Insert),
         Tabs = {}, Controls = {}, Flags = {}, _connections = {}, _keys = {}, _order = {}, _notices = {},
+        _accentTargets = setmetatable({}, { __mode = "k" }),
         _tweens = setmetatable({}, { __mode = "k" }) }, Window)
     assert(w.Width >= 580 and w.Height >= 350, "minimum window size is 580 x 350")
     local player = Players.LocalPlayer
@@ -1244,7 +1283,8 @@ function Aero:CreateWindow(options)
     w.Launcher = round(button(w.Viewport, "A", { Name = "MenuToggle", BackgroundTransparency = 0,
         BackgroundColor3 = C.Popup, Position = UDim2.fromOffset(12, 88), Size = UDim2.fromOffset(46, 46),
         TextSize = 20, Font = Enum.Font.GothamBold, TextColor3 = w.Accent, ZIndex = 150 }), 14)
-    stroke(w.Launcher, w.Accent)
+    w:_accent(stroke(w.Launcher, w.Accent), "Color")
+    w:_accent(w.Launcher, "TextColor3", function() return w.Root.Visible and w.Accent or C.Text end)
     w:SetTitle(w.Name)
     w:_bindDrag(w.Launcher, function(p)
         local active = w._drag
